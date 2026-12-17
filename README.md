@@ -1,4 +1,4 @@
-# cagepipe
+# CageParam
 
 This package provides an automated workflow for parameterizing metal–organic cages (MOCs) in AMBER, including Pd/Pt-based assemblies such as M₂L₄, M₆L₁₂, and M₁₂L₂₄ cages (M=Pd/Pt). Starting from an optimized cage geometry (cage.xyz) and DFT-generated electronic structure data, the toolkit transfers existing force-field parameters template to the target cage, derives RESP atomic charges from Molden files, and assigns the charges to MOL2 files.
 
