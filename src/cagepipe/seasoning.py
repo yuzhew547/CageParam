@@ -10,6 +10,12 @@ Strategy (guest, inside):
      guest lies along the natural channel.
   2. Try random rotations + small jitter at the cavity center.
   3. Use a tight clash cutoff (default 2.0 A); relax progressively if no fit.
+  4. If even the relaxed search cannot keep the guest at least --inside-accept
+     (default 2.0 A) from the cage, the cavity is too tight: place the guest
+     OUTSIDE the cage (shell placement, like a counterion) and print a loud
+     WARNING instead of forcing an overlapping in-cavity pose. This prevents the
+     NaN/blow-up crashes that an overlapping guest causes in equilibration.
+     Use --inside-only to disable the fallback (legacy best-effort behaviour).
 
 Strategy (counterions, outside): when --counterions N > 0, place N copies of
 a counterion template in random shells around the cage (radius = cage radius +
@@ -86,6 +92,25 @@ def xyz_to_pdb(xyz_path, pdb_path):
         )
 
 
+def read_mol2_atom_names(mol2_path):
+    """Return the atom names from a mol2 @<TRIPOS>ATOM block, in file order."""
+    names, in_atoms = [], False
+    with open(mol2_path) as f:
+        for line in f:
+            if line.startswith("@<TRIPOS>ATOM"):
+                in_atoms = True
+                continue
+            if line.startswith("@<TRIPOS>"):
+                if in_atoms:
+                    break
+                continue
+            if in_atoms:
+                parts = line.split()
+                if len(parts) >= 2:
+                    names.append(parts[1])
+    return names
+
+
 def run_autoparam(pdb_path, stem, charge, resname, atom_type="gaff2"):
     """antechamber + parmchk2 -> <stem>.mol2 and <stem>.frcmod next to pdb_path."""
     antechamber = _find_exe(ANTECHAMBER_NAMES)
@@ -111,7 +136,17 @@ def run_autoparam(pdb_path, stem, charge, resname, atom_type="gaff2"):
         scratch_mol2   = os.path.join(scratch, f"{stem}.mol2")
         scratch_frcmod = os.path.join(scratch, f"{stem}.frcmod")
         scratch_pdb    = os.path.join(scratch, os.path.basename(pdb_path))
-        shutil.copy2(pdb_path, scratch_pdb)
+        # OpenBabel's PDB writer double-lists a double-bond partner in CONECT
+        # records (e.g. "CONECT 2 19 19 1 6") and can even displace a real
+        # neighbor. antechamber -fi pdb copies those bonds verbatim, yielding a
+        # mol2 with duplicate/wrong bonds that tleap rejects with
+        # "1-4: cannot add bond". Strip CONECT so antechamber perceives the
+        # connectivity from the geometry instead (reliable for these guests).
+        with open(pdb_path) as _src, open(scratch_pdb, "w") as _dst:
+            for _l in _src:
+                if _l.startswith("CONECT"):
+                    continue
+                _dst.write(_l)
 
         print(f"  antechamber: AM1-BCC, GAFF2, nc={charge}, resname={resname}")
         ac = subprocess.run(
@@ -361,6 +396,44 @@ COUNTERION_SHELL_W  = 15.0
 COUNTERION_ATTEMPTS = 10000
 
 
+def place_outside(cage_atoms, tmpl_xyz, clash=3.0,
+                  buffer=COUNTERION_BUFFER, shell_w=COUNTERION_SHELL_W,
+                  attempts=10000, seed=0, verbose=True):
+    """Fallback when the guest cannot fit in the cavity: drop it in a random
+    shell around the cage (radius = cage_radius + buffer .. + buffer + shell_w),
+    rejecting any pose that comes within `clash` of a cage atom.
+
+    Returns (coords_list, min_cage_guest_dist). If no clash-free pose is found
+    in `attempts` tries, returns the best-separated candidate.
+    """
+    rng = random.Random(seed)
+    (cx, cy, cz), cage_radius = _geometry_stats(cage_atoms)
+    cage_center = np.array([cx, cy, cz])
+    cage_xyz = coords_array(cage_atoms)
+    tmpl_c = tmpl_xyz.mean(axis=0)
+    min_r = cage_radius + buffer
+    max_r = min_r + shell_w
+    best = None
+    for k in range(attempts):
+        theta = rng.uniform(0, 2 * math.pi)
+        phi = math.acos(rng.uniform(-1, 1))
+        r = rng.uniform(min_r, max_r)
+        center = cage_center + r * np.array([math.sin(phi) * math.cos(theta),
+                                             math.sin(phi) * math.sin(theta),
+                                             math.cos(phi)])
+        cand = tmpl_xyz - tmpl_c + center
+        d = min_pair_dist(cand, cage_xyz)
+        if d >= clash:
+            if verbose:
+                print(f"  placed OUTSIDE: shell r={r:.1f} A, min cage-guest dist={d:.2f} A, attempt {k+1}")
+            return cand.tolist(), d
+        if best is None or d > best[1]:
+            best = (cand.tolist(), d)
+    if verbose:
+        print(f"  OUTSIDE best-effort: min cage-guest dist={best[1]:.2f} A")
+    return best[0], best[1]
+
+
 def _geometry_stats(atoms):
     cx = sum(a['x'] for a in atoms) / len(atoms)
     cy = sum(a['y'] for a in atoms) / len(atoms)
@@ -473,7 +546,16 @@ def place_counterions_outside(cage_atoms, current_atoms,
                     f.writelines(ion_lines)
                     f.write("TER\nEND\n")
             target_mol2 = f"{new_resname}.mol2"
-            if os.path.abspath(target_mol2) != os.path.abspath(templ_mol2):
+            # Normalize the counterion mol2's internal resname to new_resname.
+            # We must still do this when target_mol2 collides with the template
+            # file (e.g. first counterion "BFA" + template named BFA.mol2): if
+            # the template's internal resname differs (e.g. OpenBabel left it
+            # "UNL"), skipping the write leaves BFA.mol2 carrying resname UNL,
+            # which tleap propagates and cntlgen then fails to recognize as a
+            # counterion (lumping it into the receptor). Only skip when the file
+            # is the template AND its resname already matches.
+            same_mol2 = os.path.abspath(target_mol2) == os.path.abspath(templ_mol2)
+            if (not same_mol2) or tmpl_resname != new_resname:
                 with open(templ_mol2) as f:
                     content = f.read()
                 content = re.sub(r'\b' + re.escape(tmpl_resname) + r'\b',
@@ -502,8 +584,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--cage',    default='bone.pdb',     help='cage PDB (no guest)')
     ap.add_argument('--out',     default='tastybone.pdb',help='output PDB')
-    ap.add_argument('--templ',   default='BFA.pdb',
-                    help='guest template; .pdb or .xyz (.xyz auto-converted via OpenBabel)')
+    ap.add_argument('--templ',   default=None,
+                    help='guest molecule placed INSIDE the cavity; .pdb or .xyz '
+                         '(.xyz auto-converted via OpenBabel). Optional and fully '
+                         'independent of --counterions: omit it to place no inside '
+                         'guest (e.g. counterions only).')
     ap.add_argument('--resname', default='GS1',          help='residue name for placed guest (default GS1)')
     ap.add_argument('--autoparam', action='store_true',
                     help='also run antechamber + parmchk2 to generate <stem>.mol2 and <stem>.frcmod')
@@ -514,6 +599,17 @@ def main():
     ap.add_argument('--axial',   type=float, default=2.0, help='max +/- slide along Pt-Pt axis (A)')
     ap.add_argument('--attempts',type=int,   default=20000)
     ap.add_argument('--seed',    type=int,   default=0)
+    ap.add_argument('--inside-accept', type=float, default=2.0,
+                    help='min acceptable cage-guest distance (A) for INSIDE placement; '
+                         'if the best in-cavity pose is closer than this, the cavity is '
+                         'deemed too tight and the guest is placed OUTSIDE with a warning '
+                         '(default 2.0)')
+    ap.add_argument('--outside-clash', type=float, default=3.0,
+                    help='min cage-guest distance (A) targeted when falling back to '
+                         'outside placement (default 3.0)')
+    ap.add_argument('--inside-only', action='store_true',
+                    help='disable the outside fallback; keep the best-effort in-cavity '
+                         'pose even if it overlaps the cage (legacy behaviour)')
     # Counterion options (merged from seasoning).
     ap.add_argument('--counterions',        type=int, default=0,
                     help='also place N counterion copies around the cage (default 0; off)')
@@ -525,59 +621,107 @@ def main():
                     help='counterion FRCMOD template (default BFA.frcmod)')
     args = ap.parse_args()
 
-    # 1. Resolve the guest template: xyz -> pdb via OpenBabel, pdb passes through.
-    templ_path = args.templ
-    if not os.path.isfile(templ_path):
-        sys.stderr.write(f"Guest template not found: {templ_path}\n")
+    # Guest (inside) and counterions (outside) are independent: place a guest
+    # only if --templ is given, counterions only if --counterions > 0.
+    if not args.templ and args.counterions < 1:
+        sys.stderr.write("Nothing to place: give --templ (inside guest) and/or "
+                         "--counterions N (outside counterions).\n")
         sys.exit(1)
-    stem, ext = os.path.splitext(os.path.basename(templ_path))
-    ext_lower = ext.lower()
-    if ext_lower == '.xyz':
-        pdb_from_xyz = os.path.join(os.path.dirname(templ_path) or '.', f"{stem}.pdb")
-        xyz_to_pdb(templ_path, pdb_from_xyz)
-        templ_path = pdb_from_xyz
-    elif ext_lower != '.pdb':
-        sys.stderr.write(f"Unsupported guest format '{ext}'; use .pdb or .xyz\n")
-        sys.exit(1)
-
-    # 2. Optionally parametrize the guest (antechamber + parmchk2).
-    if args.autoparam:
-        print("Generating GAFF2 parameters for guest:")
-        mol2, frcmod = run_autoparam(templ_path, stem, args.charge, args.resname)
-        print(f"  -> {mol2}\n  -> {frcmod}")
 
     cage_atoms, cage_headers = read_pdb_atoms(args.cage)
-    tmpl_atoms, _ = read_pdb_atoms(templ_path)
-    if not cage_atoms or not tmpl_atoms:
-        sys.stderr.write("Missing atoms in cage or template.\n")
+    if not cage_atoms:
+        sys.stderr.write("Missing atoms in cage.\n")
         sys.exit(1)
-
-    print(f"Cage atoms: {len(cage_atoms)}   guest template atoms: {len(tmpl_atoms)}")
-    new_coords, min_d, cut_used = place_inside(
-        cage_atoms, tmpl_atoms,
-        clash=args.clash, jitter=args.jitter, axial_slide=args.axial,
-        attempts=args.attempts, seed=args.seed,
-    )
-    if min_d < cut_used:
-        print(f"WARNING: best-effort placement; min cage-guest distance {min_d:.2f} A < target {cut_used:.2f} A")
-
     last_serial = max((a['serial'] for a in cage_atoms), default=0)
     last_res    = max((a['res_seq'] for a in cage_atoms), default=0)
 
-    # Materialise the guest's placed atoms (so counterion clash check sees them).
     guest_lines = []
     guest_atoms = []
-    last_res += 1
-    guest_res_seq = last_res
-    for i, ta in enumerate(tmpl_atoms):
-        last_serial += 1
-        a = ta.copy()
-        a['alt_loc'] = ' '
-        cx, cy, cz = new_coords[i]
-        a['x'], a['y'], a['z'] = cx, cy, cz
-        guest_atoms.append(a)
-        guest_lines.append(write_atom_line(a, last_serial, guest_res_seq,
-                                           args.resname, (cx, cy, cz)))
+    min_d = None
+    placement = None
+    if args.templ:
+        # 1. Resolve the guest template: xyz -> pdb via OpenBabel, pdb passes through.
+        templ_path = args.templ
+        if not os.path.isfile(templ_path):
+            sys.stderr.write(f"Guest template not found: {templ_path}\n")
+            sys.exit(1)
+        stem, ext = os.path.splitext(os.path.basename(templ_path))
+        ext_lower = ext.lower()
+        if ext_lower == '.xyz':
+            pdb_from_xyz = os.path.join(os.path.dirname(templ_path) or '.', f"{stem}.pdb")
+            xyz_to_pdb(templ_path, pdb_from_xyz)
+            templ_path = pdb_from_xyz
+        elif ext_lower != '.pdb':
+            sys.stderr.write(f"Unsupported guest format '{ext}'; use .pdb or .xyz\n")
+            sys.exit(1)
+
+        # 2. Optionally parametrize the guest (antechamber + parmchk2).
+        mol2 = None
+        if args.autoparam:
+            print("Generating GAFF2 parameters for guest:")
+            mol2, frcmod = run_autoparam(templ_path, stem, args.charge, args.resname)
+            print(f"  -> {mol2}\n  -> {frcmod}")
+
+        tmpl_atoms, _ = read_pdb_atoms(templ_path)
+        if not tmpl_atoms:
+            sys.stderr.write("Missing atoms in guest template.\n")
+            sys.exit(1)
+
+        # Align the placed-guest atom names with the generated mol2. OpenBabel
+        # writes generic element names (C, C, C, H, ...) into the pdb, but
+        # antechamber assigns unique names (C, C1, C2, H, ...) in the same atom
+        # order. tleap's loadpdb matches the pdb residue against the loadmol2
+        # template BY NAME, so the placed guest must carry the mol2 names or the
+        # build fails ("coordination N but only M bonded neighbors").
+        if mol2:
+            mol2_names = read_mol2_atom_names(mol2)
+            if len(mol2_names) == len(tmpl_atoms):
+                for a, nm in zip(tmpl_atoms, mol2_names):
+                    a['atom_name'] = nm
+            else:
+                sys.stderr.write(
+                    f"WARNING: mol2 atom count ({len(mol2_names)}) != guest atom "
+                    f"count ({len(tmpl_atoms)}); keeping OpenBabel names (tleap "
+                    f"loadpdb may fail to match the GS1 template).\n")
+
+        print(f"Cage atoms: {len(cage_atoms)}   guest template atoms: {len(tmpl_atoms)}")
+        new_coords, min_d, cut_used = place_inside(
+            cage_atoms, tmpl_atoms,
+            clash=args.clash, jitter=args.jitter, axial_slide=args.axial,
+            attempts=args.attempts, seed=args.seed,
+        )
+        placement = 'inside'
+        if min_d < args.inside_accept and not args.inside_only:
+            # Cavity too tight to avoid overlap -> place the guest OUTSIDE so it
+            # does not crash equilibration. Loud, unmissable warning.
+            sys.stderr.write(
+                f"\n*** WARNING: cavity of '{args.cage}' is too tight for guest "
+                f"'{args.resname}': best in-cavity pose has min cage-guest distance "
+                f"{min_d:.2f} A (< --inside-accept {args.inside_accept:.2f} A). "
+                f"Placing the guest OUTSIDE the cage instead to avoid an "
+                f"overlapping pose that would blow up equilibration. ***\n\n")
+            new_coords, min_d = place_outside(
+                cage_atoms, coords_array(tmpl_atoms),
+                clash=args.outside_clash, attempts=args.attempts, seed=args.seed,
+            )
+            placement = 'outside'
+        elif min_d < cut_used:
+            print(f"WARNING: best-effort placement; min cage-guest distance {min_d:.2f} A < target {cut_used:.2f} A")
+
+        # Materialise the guest's placed atoms (so counterion clash check sees them).
+        last_res += 1
+        guest_res_seq = last_res
+        for i, ta in enumerate(tmpl_atoms):
+            last_serial += 1
+            a = ta.copy()
+            a['alt_loc'] = ' '
+            cx, cy, cz = new_coords[i]
+            a['x'], a['y'], a['z'] = cx, cy, cz
+            guest_atoms.append(a)
+            guest_lines.append(write_atom_line(a, last_serial, guest_res_seq,
+                                               args.resname, (cx, cy, cz)))
+    else:
+        print(f"Cage atoms: {len(cage_atoms)}   (no inside guest; --templ not given)")
 
     # Counterions (optional): place N copies in shells around the cage.
     counterion_lines = []
@@ -603,16 +747,22 @@ def main():
             f.write(write_atom_line(a, a['serial'], a['res_seq'],
                                     a['res_name'], (a['x'], a['y'], a['z'])))
         f.write("TER\n")
-        f.writelines(guest_lines)
-        f.write("TER\n")
+        if guest_lines:
+            f.writelines(guest_lines)
+            f.write("TER\n")
         if counterion_lines:
             f.writelines(counterion_lines)
         f.write("END\n")
-    msg = (f"Wrote {args.out} with 1 {args.resname} inside "
-           f"(min cage-guest dist={min_d:.2f} A)")
+    parts = []
+    if guest_lines:
+        if placement == 'outside':
+            parts.append(f"1 {args.resname} OUTSIDE [cavity too tight] "
+                         f"(min cage-guest dist={min_d:.2f} A)")
+        else:
+            parts.append(f"1 {args.resname} inside (min cage-guest dist={min_d:.2f} A)")
     if args.counterions > 0:
-        msg += f" + {placed_counterions}/{args.counterions} counterions"
-    print(msg + ".")
+        parts.append(f"{placed_counterions}/{args.counterions} counterions outside")
+    print(f"Wrote {args.out} with " + (" + ".join(parts) if parts else "nothing") + ".")
 
 
 if __name__ == "__main__":

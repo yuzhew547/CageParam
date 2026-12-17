@@ -191,6 +191,11 @@ def build_parser():
                     help="path to a cntl template; defaults to the built-in template")
     ap.add_argument("--out", default="gus_solv.cntl",
                     help="output cntl path (default: gus_solv.cntl)")
+    ap.add_argument("--solvent", default="",
+                    help="Comma-separated extra solvent/co-solvent residue "
+                         "names to exclude from the receptor (e.g. 'MOL' for a "
+                         "DCM box). Water and monatomic ions are excluded "
+                         "automatically; use this for non-aqueous solvents.")
     ap.add_argument("--metal-prefix", default="P,M",
                     help="comma-separated residue-name prefixes treated as metal "
                          "atoms for POS_RESTRAINED_ATOMS (default: 'P,M')")
@@ -210,6 +215,13 @@ def main(argv=None):
         sys.exit(2)
 
     metal_prefixes = tuple(p.strip() for p in args.metal_prefix.split(",") if p.strip())
+    extra_solvent = {s.strip().upper() for s in args.solvent.split(",") if s.strip()}
+
+    def _is_excluded(resn):
+        # Solvent or ion (water/ions/counterions) OR a user-named co-solvent
+        # (e.g. DCM as "MOL"). The latter also guards against a solvent resname
+        # colliding with --metal-prefix (e.g. "MOL" matching the "M" prefix).
+        return _is_solvent_or_ion(resn) or resn.upper() in extra_solvent
 
     guest = [i for i, r, _ in atoms if r == args.resname]
     if not guest:
@@ -221,10 +233,10 @@ def main(argv=None):
         sys.exit(2)
 
     receptor = [i for i, r, _ in atoms
-                if r != args.resname and not _is_solvent_or_ion(r)]
+                if r != args.resname and not _is_excluded(r)]
     metals = [i for i, r, _ in atoms
               if r != args.resname
-              and not _is_solvent_or_ion(r)
+              and not _is_excluded(r)
               and r.startswith(metal_prefixes)]
 
     if args.template:

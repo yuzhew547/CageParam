@@ -69,8 +69,13 @@ pdb4munro input [-o OUTPUT] [--chg CHG]
 ### seasoning: place one guest molecule inside the cage or multiple counterions around the cage
 
 ```bash
-seasoning
-# seasoning is an interactive script.
+seasoning [--cage CAGE] [--out OUT] [--templ TEMPL] [--resname RESNAME] [--autoparam] [--charge CHARGE] [--inside-accept INSIDE_ACCEPT] [--inside-only] [--counterions N]
+# Optional arguments: [--cage CAGE] cage pdb file without guest (default: bone.pdb); [--out OUT] output pdb file (default: tastybone.pdb);
+# [--templ TEMPL] guest molecule placed inside the cavity (pdb or xyz); omit it to place counterions only;
+# [--resname RESNAME] residue name of the guest (default: GS1); [--autoparam] generate GAFF2 mol2/frcmod for the guest with antechamber + parmchk2; [--charge CHARGE] net charge of the guest for --autoparam;
+# [--inside-accept INSIDE_ACCEPT] if the best pose inside the cavity is closer than this to the cage (default: 2.0 A), the cavity is too tight and the guest is placed OUTSIDE the cage with a WARNING; [--inside-only] disable this fallback and keep the in-cavity pose;
+# [--counterions N] also place N counterions (BFA, BFB, ...) around the cage
+# Example: seasoning --cage bone.pdb --templ PFOA.pdb --resname GS1 --autoparam --charge -1
 ```
 
 ### munro: generate frcmod file for MOCs
@@ -94,8 +99,9 @@ tleapgen -p PDB [-o OUTPUT] [--solvent SOLVENT] [-f FRCMOD]
 ### cntlgen: generate cntl file for alchemical transfer method
 
 ```bash
-cntlgen [--pdb PDB] [--resname RESNAME] [--out OUT]
-# Optional arguments: [--pdb PDB] input system pdb file; [--resname RESNAME] residue name of the guest molecule; [-o OUTPUT] Output cntl file name.
+cntlgen [--pdb PDB] [--resname RESNAME] [--out OUT] [--solvent SOLVENT]
+# Optional arguments: [--pdb PDB] input system pdb file; [--resname RESNAME] residue name of the guest molecule; [-o OUTPUT] Output cntl file name;
+# [--solvent SOLVENT] comma-separated residue names of a non-water solvent to exclude from the receptor (e.g. MOL for a DCM box). Water and ions are excluded automatically.
 # Example: cntlgen cage_solv.pdb -out bone.pdb -resname GS1
 ```
 
